@@ -110,6 +110,7 @@ func fastOptions(port int, sweep ...int) Options {
 		ProbeTimeout: 300 * time.Millisecond,
 		SweepPorts:   sweep,
 		SweepTimeout: 200 * time.Millisecond,
+		NoDiscover:   true,
 	}
 }
 

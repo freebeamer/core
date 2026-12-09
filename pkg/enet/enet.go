@@ -2,11 +2,21 @@
 // gateway directly, or a WiFi-ENET adapter such as MHD's) without the
 // caller having to know which protocol or port it speaks.
 //
-// Connect tries the preferred port first (default 6801, HSFZ), detecting
-// HSFZ or ISO 13400 DoIP on it. If that fails it falls back to the other
-// well-known ENET ports and then to a TCP sweep of the host, probing
-// every open port for either protocol. The first port where an ECU
-// actually answers wins.
+// Connect tries, stopping at the first port where an ECU answers:
+//
+//  1. the preferred port (default 6801), detecting HSFZ or ISO 13400 DoIP;
+//  2. the endpoint that last worked for this host, if Options.Memory
+//     remembers one;
+//  3. gateways that answer UDP vehicle identification (HSFZ on 6811,
+//     DoIP on 13400), see Discover;
+//  4. the other well-known ENET ports;
+//  5. if no TCP dial so far reached the host, a quick reachability check
+//     (see Reachable): an unreachable host fails here with
+//     ErrUnreachable instead of being swept;
+//  6. a TCP sweep of the host, probing every open port for either
+//     protocol.
+//
+// The endpoint that answers is stored in Options.Memory for next time.
 //
 // Why: on 2026-11-27 the MHD WiFi-ENET adapter refused DoIP on
 // 192.168.4.1:13400 while MHD's own app was connected to 192.168.4.1:6801
@@ -19,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,6 +107,25 @@ type Options struct {
 	SweepDeadline time.Duration
 	// SkipPorts are excluded from the sweep. Default DefaultSkipPorts.
 	SkipPorts []int
+	// Memory, if set, is asked for the endpoint that last worked for
+	// this host and told about the one that answers.
+	Memory EndpointMemory
+	// NoDiscover skips UDP vehicle identification.
+	NoDiscover bool
+	// Discover tunes UDP vehicle identification (its Log is set from Log).
+	Discover DiscoverOptions
+	// HSFZPort and DoIPPort are the TCP ports dialled for a gateway found
+	// by discovery. Defaults 6801 and 13400.
+	HSFZPort int
+	DoIPPort int
+	// NoReachabilityCheck sweeps even when nothing at the host has
+	// answered, e.g. for an adapter that silently drops closed ports.
+	NoReachabilityCheck bool
+	// ReachabilityPorts are dialled at once to tell whether the host is
+	// on the network. Default DefaultReachabilityPorts.
+	ReachabilityPorts []int
+	// ReachabilityTimeout per port. Default 1.5s.
+	ReachabilityTimeout time.Duration
 	// Log, if set, receives one line per step.
 	Log func(string)
 }
@@ -131,20 +161,38 @@ func (o *Options) defaults() {
 	if o.Log == nil {
 		o.Log = func(string) {}
 	}
+	if o.HSFZPort == 0 {
+		o.HSFZPort = hsfz.DefaultTCPPort
+	}
+	if o.DoIPPort == 0 {
+		o.DoIPPort = doip.DefaultTCPPort
+	}
+	if o.ReachabilityPorts == nil {
+		o.ReachabilityPorts = DefaultReachabilityPorts
+	}
+	if o.ReachabilityTimeout == 0 {
+		o.ReachabilityTimeout = 1500 * time.Millisecond
+	}
+	o.Discover.Log = o.Log
 }
 
 // Link is an open diagnostic connection on whichever protocol and port
 // Connect found. It satisfies mhd.Transport.
 type Link struct {
 	Protocol Protocol
-	Port     int
+	// Host is the address dialled: the one passed to Connect, or another
+	// gateway found by discovery or remembered.
+	Host string
+	Port int
 	// Target is the diagnostic target address in use (DoIP: 16-bit
 	// logical address; HSFZ: 1-byte ECU address, widened).
 	Target uint16
 	// Responder is DoIP's routing activation responder (0 for HSFZ).
 	Responder uint16
-	// Scanned reports whether the fallback scanner was needed.
+	// Scanned reports whether the fallback search was needed.
 	Scanned bool
+	// Discovered holds the UDP discovery replies, if discovery ran.
+	Discovered []Announcement
 
 	send  func([]byte, time.Duration) ([]byte, error)
 	close func() error
@@ -162,8 +210,14 @@ func (l *Link) Close() error { return l.close() }
 // DoIP with a responding ECU.
 var ErrNotFound = errors.New("enet: no HSFZ or DoIP diagnostic service found")
 
+// ErrUnreachable is returned, before any sweep, when nothing at the host
+// accepted or refused a TCP connection and no UDP discovery reply came
+// from it: the host is not on the network (wrong WiFi?).
+var ErrUnreachable = errors.New("enet: adapter not reachable")
+
 // attempt records why one port/protocol did not work, for the final error.
 type attempt struct {
+	host       string
 	port       int
 	protocol   Protocol
 	identified bool // the peer spoke this protocol, but the ECU didn't answer
@@ -175,47 +229,142 @@ type attempt struct {
 func Connect(ctx context.Context, host string, opts Options) (*Link, error) {
 	opts.defaults()
 	var attempts []attempt
-	tried := map[int]bool{}
+	tried := map[string]bool{}
+	reachable := false
+	var discovered []Announcement
 
-	try := func(port int) *Link {
-		tried[port] = true
-		link, atts := probePort(ctx, host, port, opts)
+	try := func(dialHost string, port int, first Protocol) *Link {
+		tried[net.JoinHostPort(dialHost, strconv.Itoa(port))] = true
+		link, atts, reached := probePort(ctx, dialHost, port, first, opts)
 		attempts = append(attempts, atts...)
+		if reached && dialHost == host {
+			reachable = true
+		}
+		if link != nil && opts.Memory != nil {
+			opts.Memory.Remember(host, Endpoint{Host: dialHost, Port: port, Protocol: link.Protocol})
+		}
 		return link
+	}
+	wasTried := func(dialHost string, port int) bool {
+		return tried[net.JoinHostPort(dialHost, strconv.Itoa(port))]
+	}
+	found := func(link *Link) (*Link, error) {
+		link.Scanned = true
+		link.Discovered = discovered
+		return link, nil
 	}
 
 	opts.Log(fmt.Sprintf("trying %s:%d (%s)", host, opts.Port, protocolLabel(opts.Protocol)))
-	if link := try(opts.Port); link != nil {
+	if link := try(host, opts.Port, Auto); link != nil {
 		return link, nil
 	}
 	if opts.NoScan {
 		return nil, notFound(host, attempts, nil, false)
 	}
 
-	for _, port := range KnownPorts {
-		if tried[port] || ctx.Err() != nil {
-			continue
-		}
-		opts.Log(fmt.Sprintf("fallback: trying known ENET port %d", port))
-		if link := try(port); link != nil {
-			link.Scanned = true
-			return link, nil
+	if opts.Memory != nil {
+		if e, ok := opts.Memory.Recall(host); ok && !wasTried(e.Host, e.Port) && ctx.Err() == nil {
+			opts.Log("fallback: trying remembered endpoint " + e.String())
+			if link := try(e.Host, e.Port, e.Protocol); link != nil {
+				return found(link)
+			}
 		}
 	}
 
+	if !opts.NoDiscover && ctx.Err() == nil {
+		opts.Log("fallback: UDP vehicle identification")
+		discovered = Discover(ctx, host, opts.Discover)
+		opts.Log(fmt.Sprintf("discovery: %d reply(ies)", len(discovered)))
+		for _, a := range discovered {
+			if a.Address == host {
+				reachable = true
+			}
+			if opts.Protocol != Auto && a.Protocol != opts.Protocol {
+				continue
+			}
+			port := opts.HSFZPort
+			if a.Protocol == DoIP {
+				port = opts.DoIPPort
+			}
+			if wasTried(a.Address, port) || ctx.Err() != nil {
+				continue
+			}
+			if link := try(a.Address, port, a.Protocol); link != nil {
+				return found(link)
+			}
+		}
+	}
+
+	for _, port := range KnownPorts {
+		if wasTried(host, port) || ctx.Err() != nil {
+			continue
+		}
+		opts.Log(fmt.Sprintf("fallback: trying known ENET port %d", port))
+		if link := try(host, port, Auto); link != nil {
+			return found(link)
+		}
+	}
+
+	if !opts.NoReachabilityCheck && !reachable && ctx.Err() == nil {
+		ports := withoutPorts(opts.ReachabilityPorts, opts.SkipPorts)
+		opts.Log(fmt.Sprintf("checking %s is reachable (ports %v)", host, ports))
+		if !Reachable(ctx, host, ports, opts.ReachabilityTimeout) {
+			return nil, unreachable(host)
+		}
+		opts.Log(host + " is reachable")
+	}
+
 	opts.Log("fallback: sweeping " + host + " for open TCP ports")
-	open := sweep(ctx, host, opts, tried)
+	triedHere := map[int]bool{}
+	for key := range tried {
+		if h, p, err := net.SplitHostPort(key); err == nil && h == host {
+			n, _ := strconv.Atoi(p)
+			triedHere[n] = true
+		}
+	}
+	open := sweep(ctx, host, opts, triedHere)
 	opts.Log(fmt.Sprintf("sweep found %d open port(s): %v", len(open), open))
 	for _, port := range open {
 		if ctx.Err() != nil {
 			break
 		}
-		if link := try(port); link != nil {
-			link.Scanned = true
-			return link, nil
+		if link := try(host, port, Auto); link != nil {
+			return found(link)
 		}
 	}
 	return nil, notFound(host, attempts, open, true)
+}
+
+func withoutPorts(ports, skip []int) []int {
+	out := make([]int, 0, len(ports))
+	for _, p := range ports {
+		if !slices.Contains(skip, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func unreachable(host string) error {
+	var addrs []string
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+				continue
+			}
+			ips, _ := iface.Addrs()
+			for _, a := range ips {
+				if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil {
+					addrs = append(addrs, iface.Name+" "+ipnet.IP.String())
+				}
+			}
+		}
+	}
+	local := "this machine has no IPv4 address"
+	if len(addrs) > 0 {
+		local = "this machine: " + strings.Join(addrs, ", ")
+	}
+	return fmt.Errorf("%w: nothing at %s accepted or refused a TCP connection and no UDP discovery reply came from it; is this machine on the adapter's WiFi? (%s)", ErrUnreachable, host, local)
 }
 
 func protocolLabel(p Protocol) string {
@@ -225,12 +374,18 @@ func protocolLabel(p Protocol) string {
 	return string(p)
 }
 
-// probePort tries each candidate protocol on one port.
-func probePort(ctx context.Context, host string, port int, opts Options) (*Link, []attempt) {
+// probePort tries each candidate protocol on one port, first (if not
+// Auto) before the other. reached reports that the host answered: the
+// TCP connection was accepted or refused.
+func probePort(ctx context.Context, host string, port int, first Protocol, opts Options) (link *Link, atts []attempt, reached bool) {
 	order := []Protocol{HSFZ, DoIP}
 	switch {
 	case opts.Protocol != Auto:
 		order = []Protocol{opts.Protocol}
+	case first == DoIP:
+		order = []Protocol{DoIP, HSFZ}
+	case first == HSFZ:
+		order = []Protocol{HSFZ, DoIP}
 	case opts.Target != nil && *opts.Target > 0xFF:
 		// A 16-bit target can only be a DoIP logical address; probing
 		// HSFZ would waste a connection on adapters that allow just one.
@@ -239,7 +394,10 @@ func probePort(ctx context.Context, host string, port int, opts Options) (*Link,
 		order = []Protocol{DoIP, HSFZ}
 	}
 	address := net.JoinHostPort(host, strconv.Itoa(port))
-	var atts []attempt
+	where := fmt.Sprintf("port %d", port)
+	if host != "" && first != Auto {
+		where = address
+	}
 	for _, protocol := range order {
 		if ctx.Err() != nil {
 			break
@@ -253,17 +411,24 @@ func probePort(ctx context.Context, host string, port int, opts Options) (*Link,
 			link, identified, err = probeDoIP(address, opts)
 		}
 		if link != nil {
+			link.Host = host
 			link.Port = port
-			opts.Log(fmt.Sprintf("connected: %s on port %d, target 0x%X", protocol, port, link.Target))
-			return link, nil
+			opts.Log(fmt.Sprintf("connected: %s on %s, target 0x%X", protocol, where, link.Target))
+			return link, nil, true
 		}
-		opts.Log(fmt.Sprintf("port %d %s: %v", port, protocol, err))
-		atts = append(atts, attempt{port, protocol, identified, err})
-		if isRefused(err) {
-			break // nothing listening: the other protocol won't help
+		opts.Log(fmt.Sprintf("%s %s: %v", where, protocol, err))
+		atts = append(atts, attempt{host, port, protocol, identified, err})
+		if isDialError(err) {
+			// HSFZ and DoIP dial the same TCP port: if the connection
+			// couldn't be made, the other protocol can't do better.
+			if isRefused(err) {
+				reached = true
+			}
+			break
 		}
+		reached = true
 	}
-	return nil, atts
+	return nil, atts, reached
 }
 
 // probeHSFZ dials, sends TesterPresent and waits for the ECU's reply.
@@ -416,12 +581,12 @@ func notFound(host string, attempts []attempt, open []int, swept bool) error {
 	var b strings.Builder
 	for _, a := range attempts {
 		if a.identified {
-			fmt.Fprintf(&b, "; port %d speaks %s but: %v", a.port, a.protocol, a.err)
+			fmt.Fprintf(&b, "; %s speaks %s but: %v", a.where(host), a.protocol, a.err)
 		}
 	}
 	if len(attempts) > 0 {
 		a := attempts[0]
-		fmt.Fprintf(&b, "; port %d (%s): %v", a.port, a.protocol, a.err)
+		fmt.Fprintf(&b, "; %s (%s): %v", a.where(host), a.protocol, a.err)
 	}
 	if swept {
 		fmt.Fprintf(&b, "; sweep found open port(s) %v, none answered as HSFZ or DoIP", open)
@@ -429,4 +594,11 @@ func notFound(host string, attempts []attempt, open []int, swept bool) error {
 		b.WriteString("; fallback scan disabled")
 	}
 	return fmt.Errorf("%w on %s%s", ErrNotFound, host, b.String())
+}
+
+func (a attempt) where(host string) string {
+	if a.host == host {
+		return fmt.Sprintf("port %d", a.port)
+	}
+	return net.JoinHostPort(a.host, strconv.Itoa(a.port))
 }
