@@ -1,6 +1,6 @@
 # Vehicle, garage and accounts services
 
-Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phase 3 (vehicles) in progress; phases 4–7 not started.
+Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry) and 4 (map iterations) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phases 5–7 not started.
 
 ## Goal
 
@@ -173,14 +173,19 @@ CREATE TABLE vehicles (
   label              TEXT NOT NULL,   -- what technicians see
   registered_by      UUID NOT NULL,   -- account_id
   registered_at      TIMESTAMPTZ NOT NULL,
+  updated_by         UUID NOT NULL,
+  updated_at         TIMESTAMPTZ NOT NULL,
   seeded_from        UUID,            -- vehicle_transfers.id when imported
-  archived_at        TIMESTAMPTZ,
-  UNIQUE (garage_id, vin)
+  archived_at        TIMESTAMPTZ,     -- archived: read-only, hidden by default
+  archived_by        UUID
 );
+-- One active vehicle per VIN per garage; archiving frees the VIN.
+CREATE UNIQUE INDEX vehicles_active_vin ON vehicles (garage_id, vin)
+  WHERE vin IS NOT NULL AND archived_at IS NULL;
 
 CREATE TABLE vehicle_profiles (         -- exactly one per vehicle
   vehicle_id   UUID PRIMARY KEY REFERENCES vehicles(id),
-  profile_json JSONB NOT NULL,          -- core/pkg/vehicleprofile record (bindings)
+  binding_profile JSONB,                -- core types.VehicleProfile; NULL until attached
   updated_by   UUID NOT NULL,
   updated_at   TIMESTAMPTZ NOT NULL
 );
@@ -188,8 +193,7 @@ CREATE TABLE vehicle_profiles (         -- exactly one per vehicle
 CREATE TABLE blobs (                    -- content-addressed file store index
   sha256     TEXT PRIMARY KEY,
   size       BIGINT NOT NULL,
-  media_type TEXT NOT NULL,             -- bin, xdf, a2l, mapdef
-  created_at TIMESTAMPTZ NOT NULL
+  created_at TIMESTAMPTZ NOT NULL       -- the format is on the iteration
 );
 
 CREATE TABLE map_iterations (
@@ -199,9 +203,16 @@ CREATE TABLE map_iterations (
   number            INTEGER NOT NULL,                    -- 1, 2, 3 … per vehicle
   kind              TEXT NOT NULL,                       -- stock, tune, revert
   bin_sha256        TEXT NOT NULL REFERENCES blobs(sha256),
+  bin_name          TEXT NOT NULL,                       -- uploaded file name (base name only)
   definition_sha256 TEXT REFERENCES blobs(sha256),
-  checksum_provider TEXT,
-  checksum_valid    BOOLEAN,
+  definition_name   TEXT,
+  definition_format TEXT,                                -- xdf, a2l, mapdef
+  checksum_provider TEXT,                                -- NULL: no core provider recognised it
+  checksum_valid    BOOLEAN,                             -- recorded, never blocks an upload
+  checksum_summary  TEXT NOT NULL,                       -- e.g. "10 of 11 … invalid: block-0x60-1-ADD16"
+  identified_family TEXT NOT NULL,                       -- core/pkg/identify at upload
+  identified_software TEXT[] NOT NULL,
+  identified_confidence TEXT NOT NULL,
   notes             TEXT,
   technician_id     UUID,                                -- account_id from token
   imported_transfer UUID,                                -- set when seeded from another garage
