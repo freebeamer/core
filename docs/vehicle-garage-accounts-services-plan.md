@@ -1,6 +1,6 @@
 # Vehicle, garage and accounts services
 
-Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry) and 4 (map iterations) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phases 5–7 not started.
+Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry), 4 (map iterations) and 5 (live sessions) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phase 5's recovery of missed readings needs [relay#2](https://github.com/freebeamer/relay/pull/2) deployed. Phases 6–7 not started.
 
 ## Goal
 
@@ -223,17 +223,23 @@ CREATE TABLE map_iterations (
 );
 
 CREATE TABLE live_sessions (
-  id               UUID PRIMARY KEY,    -- used as the telemetry Session.ID
+  id               UUID PRIMARY KEY,    -- the telemetry Session.ID, as 32 hex digits on the wire
   vehicle_id       UUID NOT NULL REFERENCES vehicles(id),
   technician_id    UUID,                -- account_id from token
   imported_transfer UUID,               -- set when seeded from another garage
   imported_technician TEXT,
-  garage_device_id UUID,                -- which phone transmitted
   map_iteration_id UUID REFERENCES map_iterations(id), -- what was flashed, if known
   catalog_id       TEXT NOT NULL,
   catalog_version  INTEGER NOT NULL,
+  notes            TEXT NOT NULL,
+  device_id        TEXT,                -- the phone that transmitted, pinned by the first reading
   started_at       TIMESTAMPTZ NOT NULL,
   ended_at         TIMESTAMPTZ,
+  ended_by         UUID,
+  end_reason       TEXT,                -- ended | idle
+  last_reading_at  TIMESTAMPTZ,
+  reading_count    BIGINT NOT NULL,
+  rejected_count   BIGINT NOT NULL,     -- other device, other catalog, invalid values
   CHECK (technician_id IS NOT NULL OR imported_transfer IS NOT NULL)
 );
 
@@ -264,11 +270,15 @@ another garage returns 404, not 403.
    token, and returns the session ID and the vehicle's catalog.
 3. The phone uses that ID as `telemetry.Session.ID` and fills `VehicleClaim`
    from the registry instead of free text. The relay contract does not change.
-4. The vehicles ingester subscribes to the relay live feed as a service client.
-   It stores samples whose session ID matches a `live_sessions` row into
-   `live_readings`. The `(session_id, sequence)` key makes the stores
-   idempotent. After a restart, the relay's backfill fills the gap if the
-   outage was shorter than the relay's retention.
+4. The vehicles ingester subscribes to the relay live feed (`/v1/live`, with
+   the relay admin token for now). It stores samples whose session ID matches
+   a `live_sessions` row into `live_readings`. The `(session_id, sequence)`
+   key makes the stores idempotent. The live feed's connect-time backfill is
+   only 50 samples, so after every (re)connect the ingester also pages each
+   recent session's retained samples from `GET /v1/sessions/{id}/samples`.
+   An outage shorter than the relay's retention (30 min) loses nothing. The
+   first reading pins the session's device; readings from another device or
+   catalog are refused and counted.
 5. `POST …/live-sessions/{id}/end`, or an idle timeout, sets `ended_at`.
 
 ## Vehicle history transfer between garages (federated)
