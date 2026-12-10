@@ -1,6 +1,6 @@
 # Vehicle, garage and accounts services
 
-Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry), 4 (map iterations) and 5 (live sessions) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phase 5's recovery of missed readings needs [relay#2](https://github.com/freebeamer/relay/pull/2) deployed. Phases 6–7 not started.
+Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry), 4 (map iterations) and 5 (live sessions) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phase 5's recovery of missed readings uses the relay endpoint from [relay#2](https://github.com/freebeamer/relay/pull/2) (deployed). Phase 6 (clients and relay): the desktop ([desktop#2](https://github.com/freebeamer/desktop/pull/2)) and mobile ([mobile#4](https://github.com/freebeamer/mobile/pull/4)) changes are merged, and the garage discovery document is merged ([garage#2](https://github.com/freebeamer/garage/pull/2)). Account tokens at the relay ([relay#3](https://github.com/freebeamer/relay/pull/3)) are not yet merged or deployed. Phase 7 not started.
 
 ## Goal
 
@@ -477,6 +477,21 @@ Incoming requests are rate-limited per peer. A peer can be blocked.
 6. **clients and relay:** desktop and mobile login, vehicle picker, "save
    iteration" on Save As, and relay pairing authorized by an account with
    `devices.pair` instead of the admin token.
+   Done except deploying the relay change:
+   - **Discovery:** `/.well-known/freebeamer` came forward from phase 7.
+     The garage service publishes `{"freebeamer":1,"services":{…}}` with the
+     public auth, accounts, garage, vehicles and relay URLs; phase 7 adds the
+     federation key to it.
+   - **Clients:** both sign in through it and keep only the auth session
+     token. They renew garage access tokens near expiry.
+   - **Desktop:** Save As also uploads the BIN and the definition file as
+     the selected vehicle's next iteration.
+   - **Mobile:** streams with the `telemetry_session` from
+     `POST …/live-sessions` while a vehicle is selected.
+   - **Relay:** it accepts access tokens of its garage
+     (`--accounts-jwks-url`, `--garage-id`): `live.read` for the live feed,
+     catalog, clients and samples, and `devices.pair` for pairing links.
+     Logs stay admin-only, and the admin token keeps working.
 7. **history transfer:** server identity and `/.well-known/freebeamer`, signed
    federation calls, transfer requests and approvals, bundles, and
    `POST /v1/vehicles/seed`. Tested with two full deployments talking to each
