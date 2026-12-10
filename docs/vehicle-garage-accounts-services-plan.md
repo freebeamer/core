@@ -1,6 +1,6 @@
 # Vehicle, garage and accounts services
 
-Status: Phases 1 (accounts) and 2 (garage) implemented and tested in `accounts/` and `garage/`, 2026-12-10. Phases 3–7 not started.
+Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phase 3 (vehicles) in progress; phases 4–7 not started.
 
 ## Goal
 
@@ -14,7 +14,8 @@ every live session records the logged-in technician who did the work.
 | Question | Decision |
 |---|---|
 | Where vehicle data lives | New services, not the relay. The relay only transports live communication. |
-| Services | `accounts` (people, logins, rights), `garage` (the shop itself), `vehicles` (cars, ECU models, profiles, maps, recorded readings). |
+| Services | `auth` (existing: usernames, passwords, sessions), `accounts` (garage memberships, roles, rights), `garage` (the shop itself), `vehicles` (cars, ECU models, profiles, maps, recorded readings). |
+| Sign-in | Everyone signs in at `auth`. The auth session is exchanged at `accounts` for a 15-minute garage access token; accounts checks the session with auth on every exchange. Accounts stores no passwords. |
 | Technician | The currently logged-in account. It is taken from the access token, never typed in. |
 | Map iterations | Full BIN and definition bytes are stored, de-duplicated by SHA-256. |
 | Retention | Readings linked to a vehicle are kept forever. Unlinked readings keep the relay's rolling cleanup. |
@@ -26,7 +27,10 @@ every live session records the logged-in technician who did the work.
 ## Service boundaries
 
 ```
- desktop / mobile ──login──▶ accounts ──signs access token (account, garage, rights)
+ desktop / mobile ──login──▶ auth ──session
+        │
+        ├──session──▶ accounts ──introspect──▶ auth
+        │             └─signs access token (account, garage, rights)
         │                                   ▲ public key
         │ token                             │
         ├──────────▶ garage    (verifies token locally)
@@ -36,10 +40,13 @@ every live session records the logged-in technician who did the work.
                       └──▶ desktop live view (unchanged)
 ```
 
-- **accounts** owns identity and authorization: accounts, credentials, login
-  sessions, membership of garages, and roles → rights. It issues short-lived
-  signed access tokens (Ed25519). Other services verify them with the accounts
-  public key. They never call accounts on every request.
+- **auth** (the existing freebeamer/auth) owns identity: usernames, passwords
+  and sessions. Other services ask it who a session belongs to
+  (`POST /v1/introspect`).
+- **accounts** owns authorization: accounts keyed by auth tuner ID,
+  membership of garages, and roles → rights. It exchanges an auth session for
+  a short-lived signed access token (Ed25519). Other services verify it with
+  the accounts public key. They never call auth or accounts per request.
 - **garage** owns the shop: name, address and contact details, the devices and
   adapters it has paired, and its settings. It does not own people. Membership
   and rights are in accounts.
@@ -57,17 +64,16 @@ No service reads another service's tables.
 
 ```sql
 CREATE TABLE accounts (
-  id            UUID PRIMARY KEY,
-  email         TEXT NOT NULL UNIQUE,
-  display_name  TEXT NOT NULL,
-  password_hash TEXT NOT NULL,          -- argon2id
-  created_at    TIMESTAMPTZ NOT NULL,
-  disabled_at   TIMESTAMPTZ
+  id           UUID PRIMARY KEY,        -- the auth tuner ID
+  username     TEXT UNIQUE,             -- from auth; NULL until first sign-in
+  created_at   TIMESTAMPTZ NOT NULL,
+  last_seen_at TIMESTAMPTZ
 );
 
 CREATE TABLE roles (
   id   TEXT PRIMARY KEY,                -- owner, manager, technician, viewer
-  name TEXT NOT NULL
+  name TEXT NOT NULL,
+  rank INTEGER NOT NULL UNIQUE          -- nobody grants above their own rank
 );
 
 CREATE TABLE role_rights (
@@ -81,24 +87,17 @@ CREATE TABLE memberships (              -- account ↔ garage, many-to-many
   garage_id  UUID NOT NULL,             -- owned by the garage service
   role_id    TEXT NOT NULL REFERENCES roles(id),
   created_at TIMESTAMPTZ NOT NULL,
+  created_by UUID REFERENCES accounts(id),
   revoked_at TIMESTAMPTZ,
   PRIMARY KEY (account_id, garage_id)
 );
-
-CREATE TABLE login_sessions (           -- refresh tokens, hashed like the relay's
-  token_hash TEXT PRIMARY KEY,
-  account_id UUID NOT NULL REFERENCES accounts(id),
-  garage_id  UUID NOT NULL,
-  issued_at  TIMESTAMPTZ NOT NULL,
-  expires_at TIMESTAMPTZ NOT NULL,
-  revoked_at TIMESTAMPTZ
-);
 ```
 
-Login picks one garage. The access token carries `account_id`, `garage_id`,
-the rights for that membership, and an expiry of about 15 minutes. Revoking a
-membership or disabling an account revokes its login sessions immediately, the
-same rule the relay follows for `RevokeClient`.
+`POST /v1/tokens` with the auth session as bearer token picks one garage and
+returns the access token: `account_id` (tuner ID), username, `garage_id`, role,
+rights, and an expiry of 15 minutes that never outlives the auth session.
+Logging out or revoking the tuner at auth, or removing the membership, stops
+new tokens at once; a token already issued lasts until it expires.
 
 ### Rights
 
@@ -434,14 +433,15 @@ Incoming requests are rate-limited per peer. A peer can be blocked.
 
 1. **accounts:** module, migrations, register/login/refresh/logout, memberships,
    roles and rights, token signing, and a public-key endpoint.
-   Done: see `accounts/README.md`. Tokens are EdDSA JWTs; public keys are at
-   `/.well-known/jwks.json`. Self-registration is off by default; the first
-   owner is created with the CLI. Postgres and accounts run from
-   `accounts/deploy/docker-compose.yml` on the `freebeamer` Docker network.
+   Done: see the accounts README. Tokens are EdDSA JWTs; public keys are at
+   `/.well-known/jwks.json`. Sign-in moved to freebeamer/auth (accounts#1):
+   accounts holds no passwords and exchanges auth sessions for access
+   tokens. Postgres and accounts run from `accounts/deploy/docker-compose.yml`
+   on the `freebeamer` Docker network.
 2. **garage:** garages and devices, gated by rights.
    Done: see `garage/README.md`. Garages are created by the operator with
-   `freebeamer-garage garage create`, which makes an existing account the
-   first owner through a new accounts internal API (second port, shared
+   `freebeamer-garage garage create --owner-id <auth tuner ID>`, which makes
+   that person the first owner through a new accounts internal API (second port, shared
    secret, refuses garages that already have members). Settings include
    `incoming_transfers_enabled` with a change log. The vehicles service
    will read settings from `GET /internal/v1/garages/{id}/settings`.
