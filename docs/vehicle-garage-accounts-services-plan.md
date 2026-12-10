@@ -1,0 +1,470 @@
+# Vehicle, garage and accounts services
+
+Status: Phases 1 (accounts) and 2 (garage) implemented and tested in `accounts/` and `garage/`, 2026-12-10. Phases 3–7 not started.
+
+## Goal
+
+Register every car a garage works on. Each car has an ECU model (shared by
+many cars), one profile, a history of map iterations (full BIN + definition),
+and every live reading transmitted while it was connected. Every iteration and
+every live session records the logged-in technician who did the work.
+
+## Decisions taken
+
+| Question | Decision |
+|---|---|
+| Where vehicle data lives | New services, not the relay. The relay only transports live communication. |
+| Services | `accounts` (people, logins, rights), `garage` (the shop itself), `vehicles` (cars, ECU models, profiles, maps, recorded readings). |
+| Technician | The currently logged-in account. It is taken from the access token, never typed in. |
+| Map iterations | Full BIN and definition bytes are stored, de-duplicated by SHA-256. |
+| Retention | Readings linked to a vehicle are kept forever. Unlinked readings keep the relay's rolling cleanup. |
+| Deployment | Three containers: `freebeamer-accounts`, `freebeamer-garage`, `freebeamer-vehicles`, next to `freebeamer-relay`. |
+| Database | A new FreeBeamer `postgres:16` container with its own named volume, in the same compose file. One database and one role per service (`accounts`, `garage`, `vehicles`); no service can read another's tables. Separate from the Pact project's Postgres. The relay keeps its SQLite buffer. |
+| After a transfer | Approving only sends the history. Nothing is archived or changed at Garage A. |
+| Cars changing garage | Federated: B requests history from A's server by VIN. A must approve each request by hand, and can turn incoming requests off entirely. B seeds a new vehicle from A's signed bundle. |
+
+## Service boundaries
+
+```
+ desktop / mobile ──login──▶ accounts ──signs access token (account, garage, rights)
+        │                                   ▲ public key
+        │ token                             │
+        ├──────────▶ garage    (verifies token locally)
+        ├──────────▶ vehicles  (verifies token locally)
+        │
+ phone ──samples──▶ relay ──live feed──▶ vehicles ingester (permanent copy)
+                      └──▶ desktop live view (unchanged)
+```
+
+- **accounts** owns identity and authorization: accounts, credentials, login
+  sessions, membership of garages, and roles → rights. It issues short-lived
+  signed access tokens (Ed25519). Other services verify them with the accounts
+  public key. They never call accounts on every request.
+- **garage** owns the shop: name, address and contact details, the devices and
+  adapters it has paired, and its settings. It does not own people. Membership
+  and rights are in accounts.
+- **vehicles** owns everything about a car. It only ever refers to accounts and
+  garages by ID.
+- **relay** keeps its current job: it pairs devices, receives samples and fans
+  them out live. Its rolling buffer stays a buffer.
+
+Each service is a new Go module in `go.work` (`accounts/`, `garage/`,
+`vehicles/`) with the same layout as `relay/`: a `Store` interface, numbered
+SQL migrations, and a `cmd/` entry point. Each service has its own database.
+No service reads another service's tables.
+
+## accounts
+
+```sql
+CREATE TABLE accounts (
+  id            UUID PRIMARY KEY,
+  email         TEXT NOT NULL UNIQUE,
+  display_name  TEXT NOT NULL,
+  password_hash TEXT NOT NULL,          -- argon2id
+  created_at    TIMESTAMPTZ NOT NULL,
+  disabled_at   TIMESTAMPTZ
+);
+
+CREATE TABLE roles (
+  id   TEXT PRIMARY KEY,                -- owner, manager, technician, viewer
+  name TEXT NOT NULL
+);
+
+CREATE TABLE role_rights (
+  role_id TEXT NOT NULL REFERENCES roles(id),
+  right   TEXT NOT NULL,                -- see "Rights" below
+  PRIMARY KEY (role_id, right)
+);
+
+CREATE TABLE memberships (              -- account ↔ garage, many-to-many
+  account_id UUID NOT NULL REFERENCES accounts(id),
+  garage_id  UUID NOT NULL,             -- owned by the garage service
+  role_id    TEXT NOT NULL REFERENCES roles(id),
+  created_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  PRIMARY KEY (account_id, garage_id)
+);
+
+CREATE TABLE login_sessions (           -- refresh tokens, hashed like the relay's
+  token_hash TEXT PRIMARY KEY,
+  account_id UUID NOT NULL REFERENCES accounts(id),
+  garage_id  UUID NOT NULL,
+  issued_at  TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ
+);
+```
+
+Login picks one garage. The access token carries `account_id`, `garage_id`,
+the rights for that membership, and an expiry of about 15 minutes. Revoking a
+membership or disabling an account revokes its login sessions immediately, the
+same rule the relay follows for `RevokeClient`.
+
+### Rights
+
+`garage.manage`, `members.manage`, `devices.pair`, `vehicles.read`,
+`vehicles.write`, `maps.read`, `maps.upload`, `live.record`, `live.read`,
+`vehicles.transfer`, `vehicles.transfer.approve`.
+A technician gets `vehicles.read/write`, `maps.read/upload`, `live.record/read`.
+
+## garage
+
+```sql
+CREATE TABLE garages (
+  id         UUID PRIMARY KEY,
+  name       TEXT NOT NULL,
+  address    TEXT,
+  phone      TEXT,
+  created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE garage_devices (           -- phones/adapters; links to a relay client
+  id              UUID PRIMARY KEY,
+  garage_id       UUID NOT NULL REFERENCES garages(id),
+  relay_client_id TEXT NOT NULL UNIQUE, -- relay clients.id
+  label           TEXT NOT NULL,
+  kind            TEXT NOT NULL,        -- phone, adapter
+  created_at      TIMESTAMPTZ NOT NULL,
+  retired_at      TIMESTAMPTZ
+);
+
+CREATE TABLE garage_settings (
+  garage_id                  UUID PRIMARY KEY REFERENCES garages(id),
+  incoming_transfers_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_by                 UUID NOT NULL,   -- account_id
+  updated_at                 TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE garage_settings_audit (
+  id         BIGSERIAL PRIMARY KEY,
+  garage_id  UUID NOT NULL REFERENCES garages(id),
+  setting    TEXT NOT NULL,
+  old_value  TEXT,
+  new_value  TEXT NOT NULL,
+  changed_by UUID NOT NULL,
+  changed_at TIMESTAMPTZ NOT NULL
+);
+```
+
+Pairing a phone becomes a `devices.pair` action by a logged-in account. That
+replaces handing out the relay admin token (phase 6).
+
+## vehicles
+
+```sql
+CREATE TABLE ecu_models (               -- one row, many vehicles
+  id                   UUID PRIMARY KEY,
+  vendor               TEXT NOT NULL,   -- Bosch
+  family               TEXT NOT NULL,   -- MEVD17.2.6
+  checksum_provider_id TEXT,            -- core/pkg/checksum provider ID
+  telemetry_catalog_id TEXT,            -- e.g. mhd.mg1.monitor
+  UNIQUE (vendor, family)
+);
+
+CREATE TABLE vehicles (
+  id                 UUID PRIMARY KEY,
+  garage_id          UUID NOT NULL,
+  ecu_model_id       UUID NOT NULL REFERENCES ecu_models(id),
+  vin                TEXT,            -- personal data: garage members only
+  make               TEXT NOT NULL,
+  model              TEXT NOT NULL,
+  year               INTEGER,
+  engine             TEXT,            -- N55
+  installed_software TEXT,            -- e.g. 75P9EJ0B, as last read
+  label              TEXT NOT NULL,   -- what technicians see
+  registered_by      UUID NOT NULL,   -- account_id
+  registered_at      TIMESTAMPTZ NOT NULL,
+  seeded_from        UUID,            -- vehicle_transfers.id when imported
+  archived_at        TIMESTAMPTZ,
+  UNIQUE (garage_id, vin)
+);
+
+CREATE TABLE vehicle_profiles (         -- exactly one per vehicle
+  vehicle_id   UUID PRIMARY KEY REFERENCES vehicles(id),
+  profile_json JSONB NOT NULL,          -- core/pkg/vehicleprofile record (bindings)
+  updated_by   UUID NOT NULL,
+  updated_at   TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE blobs (                    -- content-addressed file store index
+  sha256     TEXT PRIMARY KEY,
+  size       BIGINT NOT NULL,
+  media_type TEXT NOT NULL,             -- bin, xdf, a2l, mapdef
+  created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE map_iterations (
+  id                UUID PRIMARY KEY,
+  vehicle_id        UUID NOT NULL REFERENCES vehicles(id),
+  parent_id         UUID REFERENCES map_iterations(id),  -- NULL = stock read
+  number            INTEGER NOT NULL,                    -- 1, 2, 3 … per vehicle
+  kind              TEXT NOT NULL,                       -- stock, tune, revert
+  bin_sha256        TEXT NOT NULL REFERENCES blobs(sha256),
+  definition_sha256 TEXT REFERENCES blobs(sha256),
+  checksum_provider TEXT,
+  checksum_valid    BOOLEAN,
+  notes             TEXT,
+  technician_id     UUID,                                -- account_id from token
+  imported_transfer UUID,                                -- set when seeded from another garage
+  imported_technician TEXT,                              -- display name from the source garage
+  created_at        TIMESTAMPTZ NOT NULL,
+  UNIQUE (vehicle_id, number),
+  CHECK (technician_id IS NOT NULL OR imported_transfer IS NOT NULL)
+);
+
+CREATE TABLE live_sessions (
+  id               UUID PRIMARY KEY,    -- used as the telemetry Session.ID
+  vehicle_id       UUID NOT NULL REFERENCES vehicles(id),
+  technician_id    UUID,                -- account_id from token
+  imported_transfer UUID,               -- set when seeded from another garage
+  imported_technician TEXT,
+  garage_device_id UUID,                -- which phone transmitted
+  map_iteration_id UUID REFERENCES map_iterations(id), -- what was flashed, if known
+  catalog_id       TEXT NOT NULL,
+  catalog_version  INTEGER NOT NULL,
+  started_at       TIMESTAMPTZ NOT NULL,
+  ended_at         TIMESTAMPTZ,
+  CHECK (technician_id IS NOT NULL OR imported_transfer IS NOT NULL)
+);
+
+CREATE TABLE live_readings (            -- permanent, never pruned
+  session_id  UUID NOT NULL REFERENCES live_sessions(id),
+  sequence    BIGINT NOT NULL,
+  ts_client   TIMESTAMPTZ NOT NULL,
+  ts_received TIMESTAMPTZ NOT NULL,
+  values_json JSONB NOT NULL,
+  PRIMARY KEY (session_id, sequence)
+);
+```
+
+BIN and definition bytes go into an object store keyed by SHA-256: a local
+volume first, S3-compatible storage later. `blobs` is the index. Uploading the
+same stock read twice stores it once. A download checks the hash before it
+returns the bytes.
+
+Every query is limited to the garage in the caller's token. A vehicle in
+another garage returns 404, not 403.
+
+## How a live session is recorded
+
+1. The technician is logged in on the desktop or phone and picks a registered
+   vehicle.
+2. The client calls `POST /v1/vehicles/{id}/live-sessions` (needs
+   `live.record`). Vehicles creates the row with `technician_id` taken from the
+   token, and returns the session ID and the vehicle's catalog.
+3. The phone uses that ID as `telemetry.Session.ID` and fills `VehicleClaim`
+   from the registry instead of free text. The relay contract does not change.
+4. The vehicles ingester subscribes to the relay live feed as a service client.
+   It stores samples whose session ID matches a `live_sessions` row into
+   `live_readings`. The `(session_id, sequence)` key makes the stores
+   idempotent. After a restart, the relay's backfill fills the gap if the
+   outage was shorter than the relay's retention.
+5. `POST …/live-sessions/{id}/end`, or an idle timeout, sets `ended_at`.
+
+## Vehicle history transfer between garages (federated)
+
+Each garage runs its own FreeBeamer servers at its own public URL. When a car
+moves from Garage A to Garage B, B asks A for the car's history using the VIN
+and A's server URL. Nothing leaves A until a person at A approves that
+specific request. There is no auto-approval. Once A approves, A sends back a
+signed history bundle, and B **seeds** a new vehicle from it. Approving only
+sends the car's history. It does not archive, lock or change anything at A,
+and A's vehicle and records stay exactly as they were.
+
+### Server identity
+
+- Each deployment has an Ed25519 server key, mounted into the vehicles service
+  as a secret. The garage service publishes the public half at
+  `GET /.well-known/freebeamer`:
+  `{server_url, garage_name, keys: [{id, ed25519_public_key}], federation_api,
+  transfers: "accepting" | "disabled"}`.
+- Every server-to-server call is signed with RFC 9421 HTTP Message Signatures
+  (`ed25519`). The signature covers method, path, `content-digest`, `date` and
+  a nonce. Calls more than 5 minutes off, or reusing a nonce, are refused.
+- `federation_peers` pins each peer's key on first contact (trust on first
+  use). A key change is refused until a manager approves it.
+- Peer URLs must be `https`. They may not resolve to loopback, private or
+  link-local addresses unless they are on an allowlist. Otherwise a typed URL
+  could be used to probe the garage's internal network.
+
+### Turning incoming requests off
+
+A garage can refuse all incoming transfer requests. This is a garage setting,
+`incoming_transfers_enabled`, owned by the garage service and changed through
+`PUT /v1/garage/settings`, which needs `garage.manage`. It is on by default.
+Each change is recorded with who made it and when.
+
+While it is off:
+- `POST /federation/v1/transfer-requests` answers `403
+  {"error": "transfers_disabled"}` before it reads the body. Nothing is
+  stored, and B's technician sees the reason at once instead of waiting 14
+  days. This tells B only the garage's policy, never whether a VIN exists.
+- `/.well-known/freebeamer` shows `transfers: "disabled"`, so B's server can
+  refuse before it sends anything.
+- Requests that were already pending stay in A's inbox and can still be
+  approved or declined by hand. Bundles already approved stay downloadable
+  until they expire. Turning the setting off stops new requests; it doesn't
+  undo decisions.
+
+The vehicles service reads the setting from the garage service and caches it
+for at most 30 seconds. Turning transfers off takes effect within that time.
+
+To refuse only certain garages, block those peers instead (see "Tables").
+
+### Flow
+
+```
+Garage B (requester)                         Garage A (holder)
+────────────────────                         ─────────────────
+technician: POST /v1/transfers
+  {vin, source_server_url, message}
+  → fetch A/.well-known, pin key
+  → signed POST /federation/v1/transfer-requests ──▶ 403 if A has transfers turned off;
+                                                    otherwise stored, and always 202,
+                                                    whether or not the VIN exists
+                                                    manager sees it in the inbox only if
+                                                    the VIN matches one of A's vehicles
+                                                    POST /v1/transfers/{id}/approve {scope}
+                                                    → build manifest + blobs, sign manifest
+  incoming decision  ◀── signed POST /federation/v1/transfer-requests/{id}/decision
+                         {status: approved, bundle_expires_at}   (or declined)
+technician: POST /v1/vehicles/seed {transfer_id}
+  → signed GET  /federation/v1/bundles/{id}/manifest ──▶
+  → signed GET  /federation/v1/bundles/{id}/blobs/{sha256} (each file)
+  → verify manifest signature and every SHA-256
+  → create vehicle + profile + iterations + sessions/readings in one transaction
+  ← 201 {vehicle_id}
+```
+
+A request A cannot match, or does not answer within 14 days, is answered
+`declined`. B is never told whether the VIN exists at A, so the endpoint can't
+be used to find out which garage has worked on a given car.
+
+### Endpoints
+
+Client-facing (account token):
+
+| Method and path | Side | Right | Purpose |
+|---|---|---|---|
+| `POST /v1/transfers` | B | `vehicles.transfer` | Send a request: `{vin, source_server_url, message}` |
+| `GET /v1/transfers?direction=in\|out` | both | `vehicles.read` | Inbox / outbox with status |
+| `POST /v1/transfers/{id}/approve` | A | `vehicles.transfer.approve` | `{scope: {profile, maps, definitions, readings}}` |
+| `POST /v1/transfers/{id}/decline` | A | `vehicles.transfer.approve` | Decline |
+| `POST /v1/vehicles/seed` | B | `vehicles.transfer` | `{transfer_id}`: download, verify, create the vehicle |
+| `PUT /v1/garage/settings` | A | `garage.manage` | `{incoming_transfers_enabled: false}` turns incoming requests off (garage service) |
+| `POST /v1/federation/peers/{url}/block` | A | `garage.manage` | Refuse one garage only |
+
+Federation (server signature; account tokens are never accepted here):
+
+| Method and path | Served by | Purpose |
+|---|---|---|
+| `GET /.well-known/freebeamer` | both | Server identity and public keys |
+| `POST /federation/v1/transfer-requests` | A | Receive a request; `403 transfers_disabled` while A has transfers turned off |
+| `POST /federation/v1/transfer-requests/{id}/decision` | B | Receive approve/decline |
+| `GET /federation/v1/bundles/{id}/manifest` | A | Signed manifest; only for the requesting server, until it expires |
+| `GET /federation/v1/bundles/{id}/blobs/{sha256}` | A | One file listed in that manifest |
+
+### History bundle
+
+The manifest (`format: freebeamer-vehicle-history`, `version: 1`) is JSON,
+signed with A's server key as a detached signature over its exact bytes. It
+contains:
+
+- `vehicle`: VIN, make, model, year, engine, installed software and ECU model
+  (vendor + family)
+- `profile`
+- `iterations`: number, parent number, kind, BIN/definition SHA-256, checksum
+  result, notes, technician display name, created_at
+- `sessions`: catalog, times and technician display name, with readings as one
+  NDJSON blob per session, referenced by SHA-256
+
+Only what the approved scope includes is listed. Customer details and
+technician account IDs and emails are never included.
+
+### Seeding at B
+
+- The ECU model is matched on (vendor, family), and created if B lacks it.
+- Iteration numbers are kept, and B's own new iterations continue after them.
+  Imported rows carry `imported_transfer` and `imported_technician`, and
+  `technician_id` stays empty, so imported work is never credited to a B
+  account.
+- `vehicles.seeded_from` points at the transfer. Seeding a transfer twice is
+  refused. If B already has that VIN, seeding is refused until that vehicle is
+  archived.
+- Limits are enforced before downloading: number of blobs, size of each and
+  total size.
+
+### Tables (vehicles service)
+
+```sql
+CREATE TABLE federation_peers (
+  server_url   TEXT PRIMARY KEY,
+  key_id       TEXT NOT NULL,
+  public_key   BYTEA NOT NULL,
+  garage_name  TEXT NOT NULL,
+  first_seen   TIMESTAMPTZ NOT NULL,
+  last_seen    TIMESTAMPTZ NOT NULL,
+  blocked_at   TIMESTAMPTZ
+);
+
+CREATE TABLE vehicle_transfers (
+  id                UUID PRIMARY KEY,      -- same ID on both servers
+  direction         TEXT NOT NULL,         -- in (we hold it) | out (we asked)
+  peer_server_url   TEXT NOT NULL REFERENCES federation_peers(server_url),
+  vin               TEXT NOT NULL,
+  message           TEXT,
+  requested_by      UUID,                  -- out: our account
+  requester_name    TEXT,                  -- in: as the peer stated it
+  status            TEXT NOT NULL,         -- sent|pending|approved|declined|expired|seeded
+  vehicle_id        UUID REFERENCES vehicles(id), -- in: matched; out: seeded
+  scope_json        JSONB,
+  manifest_sha256   TEXT REFERENCES blobs(sha256),
+  decided_by        UUID,
+  bundle_expires_at TIMESTAMPTZ,
+  created_at        TIMESTAMPTZ NOT NULL,
+  decided_at        TIMESTAMPTZ,
+  seeded_at         TIMESTAMPTZ
+);
+CREATE INDEX ON vehicle_transfers (direction, status);
+```
+
+Incoming requests are rate-limited per peer. A peer can be blocked.
+
+## Rollout phases
+
+1. **accounts:** module, migrations, register/login/refresh/logout, memberships,
+   roles and rights, token signing, and a public-key endpoint.
+   Done: see `accounts/README.md`. Tokens are EdDSA JWTs; public keys are at
+   `/.well-known/jwks.json`. Self-registration is off by default; the first
+   owner is created with the CLI. Postgres and accounts run from
+   `accounts/deploy/docker-compose.yml` on the `freebeamer` Docker network.
+2. **garage:** garages and devices, gated by rights.
+   Done: see `garage/README.md`. Garages are created by the operator with
+   `freebeamer-garage garage create`, which makes an existing account the
+   first owner through a new accounts internal API (second port, shared
+   secret, refuses garages that already have members). Settings include
+   `incoming_transfers_enabled` with a change log. The vehicles service
+   will read settings from `GET /internal/v1/garages/{id}/settings`.
+   `/.well-known/freebeamer` moves to phase 7, where the federation key
+   it publishes is created.
+3. **vehicles registry:** ECU models (seeded with Bosch MEVD17.2.6), vehicles,
+   profiles.
+4. **map iterations:** blob store, upload/download, iteration history, and the
+   checksum result recorded on upload via `core/pkg/checksum`.
+5. **live sessions:** session API, relay feed ingester, permanent readings,
+   history queries.
+6. **clients and relay:** desktop and mobile login, vehicle picker, "save
+   iteration" on Save As, and relay pairing authorized by an account with
+   `devices.pair` instead of the admin token.
+7. **history transfer:** server identity and `/.well-known/freebeamer`, signed
+   federation calls, transfer requests and approvals, bundles, and
+   `POST /v1/vehicles/seed`. Tested with two full deployments talking to each
+   other.
+
+Each phase ships with store tests against a real database, and with handler
+tests that cover the rights and cross-garage checks.
+
+## Open decisions
+
+- **Customers:** whether vehicle owners and contact details are in scope, and
+  which service owns them (probably garage).
