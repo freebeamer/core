@@ -1,6 +1,6 @@
 # Vehicle, garage and accounts services
 
-Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry), 4 (map iterations) and 5 (live sessions) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phase 5's recovery of missed readings uses the relay endpoint from [relay#2](https://github.com/freebeamer/relay/pull/2) (deployed). Phase 6 (clients and relay): the desktop ([desktop#2](https://github.com/freebeamer/desktop/pull/2)) and mobile ([mobile#4](https://github.com/freebeamer/mobile/pull/4)) changes are merged, and the garage discovery document is merged ([garage#2](https://github.com/freebeamer/garage/pull/2)). Account tokens at the relay ([relay#3](https://github.com/freebeamer/relay/pull/3)) are not yet merged or deployed. Phase 7 not started.
+Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry), 4 (map iterations) and 5 (live sessions) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phase 5's recovery of missed readings uses the relay endpoint from [relay#2](https://github.com/freebeamer/relay/pull/2) (deployed). Phase 6 (clients and relay): the desktop ([desktop#2](https://github.com/freebeamer/desktop/pull/2)) and mobile ([mobile#4](https://github.com/freebeamer/mobile/pull/4)) changes are merged, and the garage discovery document is merged ([garage#2](https://github.com/freebeamer/garage/pull/2)). Account tokens at the relay ([relay#3](https://github.com/freebeamer/relay/pull/3)) are merged and deployed. Phase 7 (history transfers) is merged in [vehicles#4](https://github.com/freebeamer/vehicles/pull/4) and [garage#3](https://github.com/freebeamer/garage/pull/3). It is off until a deployment sets a server key, and no client has transfer screens yet.
 
 ## Goal
 
@@ -477,7 +477,7 @@ Incoming requests are rate-limited per peer. A peer can be blocked.
 6. **clients and relay:** desktop and mobile login, vehicle picker, "save
    iteration" on Save As, and relay pairing authorized by an account with
    `devices.pair` instead of the admin token.
-   Done except deploying the relay change:
+   Done:
    - **Discovery:** `/.well-known/freebeamer` came forward from phase 7.
      The garage service publishes `{"freebeamer":1,"services":{…}}` with the
      public auth, accounts, garage, vehicles and relay URLs; phase 7 adds the
@@ -496,11 +496,46 @@ Incoming requests are rate-limited per peer. A peer can be blocked.
    federation calls, transfer requests and approvals, bundles, and
    `POST /v1/vehicles/seed`. Tested with two full deployments talking to each
    other.
+   Done (see "Vehicle history transfer" in the vehicles README). Choices
+   made while building it:
+   - **One garage per deployment:** a deployment federates for one garage
+     (`--federation-garage-id`). Transfer endpoints refuse members of
+     other garages on the same server.
+   - **Identity:** `server_url` is the public garage URL and
+     `federation_api` the public vehicles URL. The key ID is the first 16
+     hex digits of the key's SHA-256.
+   - **Signed components:** `@method`, `@authority`, `@path`,
+     `content-digest`, `date` and a `freebeamer-server` header naming the
+     signer, plus the nonce parameter.
+   - **Peer endpoints:** blocking and accepting a changed key are
+     `POST /v1/federation/peers/{block,unblock,accept-key}` with
+     `{server_url}` in the body.
+   - **Readings:** only ended sessions with readings are sent, one NDJSON
+     file per session.
+   - **Seeding:** B re-runs identification and checksum verification on
+     every imported BIN rather than trusting A's result.
+   - **Expiry and limits:** bundles expire after 7 days. Requests are
+     limited to 30 an hour per peer. Seeding is limited to 5000 files,
+     1 GiB per file and 8 GiB in all.
+   - **Technician names:** iterations and live sessions now keep the
+     technician's name, because bundles name technicians, never accounts.
+     Work recorded before this has no name.
+   - **Testing:** done in-process (two deployments in one test) and with
+     the real binaries as two deployments on one machine. That run moved a
+     real N55 history: 3 iterations, 1 session and 81 readings.
 
 Each phase ships with store tests against a real database, and with handler
 tests that cover the rights and cross-garage checks.
 
 ## Open decisions
+
+- **Transfer screens:** the desktop and phone have no transfer screens
+  yet; the API is complete.
+- **Vehicles ingester credential:** the ingester still reads the relay
+  with the admin token, and should get a read-only credential.
+- **Server key rotation:** rotating a key invalidates bundles approved
+  before the rotation, and peers must accept the new key. Publishing two
+  keys during a rotation is not supported yet.
 
 - **Customers:** whether vehicle owners and contact details are in scope, and
   which service owns them (probably garage).
