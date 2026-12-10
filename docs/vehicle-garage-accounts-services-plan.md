@@ -1,6 +1,6 @@
 # Vehicle, garage and accounts services
 
-Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry), 4 (map iterations) and 5 (live sessions) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phase 5's recovery of missed readings uses the relay endpoint from [relay#2](https://github.com/freebeamer/relay/pull/2) (deployed). Phase 6 (clients and relay): the desktop ([desktop#2](https://github.com/freebeamer/desktop/pull/2)) and mobile ([mobile#4](https://github.com/freebeamer/mobile/pull/4)) changes are merged, and the garage discovery document is merged ([garage#2](https://github.com/freebeamer/garage/pull/2)). Account tokens at the relay ([relay#3](https://github.com/freebeamer/relay/pull/3)) are merged and deployed. Phase 7 (history transfers) is merged in [vehicles#4](https://github.com/freebeamer/vehicles/pull/4) and [garage#3](https://github.com/freebeamer/garage/pull/3). It is off until a deployment sets a server key, and no client has transfer screens yet.
+Status: Phases 1 (accounts) and 2 (garage) implemented and merged in [freebeamer/accounts](https://github.com/freebeamer/accounts) and [freebeamer/garage](https://github.com/freebeamer/garage), 2026-12-10. Sign-in goes through [freebeamer/auth](https://github.com/freebeamer/auth). Phases 3 (vehicle registry), 4 (map iterations) and 5 (live sessions) implemented and merged in [freebeamer/vehicles](https://github.com/freebeamer/vehicles). Phase 5's recovery of missed readings uses the relay endpoint from [relay#2](https://github.com/freebeamer/relay/pull/2) (deployed). Phase 6 (clients and relay): the desktop ([desktop#2](https://github.com/freebeamer/desktop/pull/2)) and mobile ([mobile#4](https://github.com/freebeamer/mobile/pull/4)) changes are merged, and the garage discovery document is merged ([garage#2](https://github.com/freebeamer/garage/pull/2)). Account tokens at the relay ([relay#3](https://github.com/freebeamer/relay/pull/3)) are merged and deployed. Phase 7 (history transfers) is merged in [vehicles#4](https://github.com/freebeamer/vehicles/pull/4) and [garage#3](https://github.com/freebeamer/garage/pull/3). It is off until a deployment sets a server key. Key rotation ([vehicles#5](https://github.com/freebeamer/vehicles/pull/5), [garage#4](https://github.com/freebeamer/garage/pull/4)) and the desktop's Transfers view ([desktop#3](https://github.com/freebeamer/desktop/pull/3)) followed.
 
 ## Goal
 
@@ -302,7 +302,13 @@ and A's vehicle and records stay exactly as they were.
   (`ed25519`). The signature covers method, path, `content-digest`, `date` and
   a nonce. Calls more than 5 minutes off, or reusing a nonce, are refused.
 - `federation_peers` pins each peer's key on first contact (trust on first
-  use). A key change is refused until a manager approves it.
+  use). A key change is refused until a manager approves it, unless the
+  pinned key endorsed it.
+- Rotating a key: `freebeamer-vehicles federation-key rotate` signs the new
+  key with the old one. The garage service publishes these `endorsements`,
+  and peers follow the chain from their pinned key without a manager.
+  Manifests are signed when served, so bundles approved before a rotation
+  stay valid.
 - Peer URLs must be `https`. They may not resolve to loopback, private or
   link-local addresses unless they are on an allowlist. Otherwise a typed URL
   could be used to probe the garage's internal network.
@@ -529,13 +535,10 @@ tests that cover the rights and cross-garage checks.
 
 ## Open decisions
 
-- **Transfer screens:** the desktop and phone have no transfer screens
-  yet; the API is complete.
+- **Transfer screens on the phone:** the desktop has a Transfers view; the
+  phone has none, and may not need one.
 - **Vehicles ingester credential:** the ingester still reads the relay
   with the admin token, and should get a read-only credential.
-- **Server key rotation:** rotating a key invalidates bundles approved
-  before the rotation, and peers must accept the new key. Publishing two
-  keys during a rotation is not supported yet.
 
 - **Customers:** whether vehicle owners and contact details are in scope, and
   which service owns them (probably garage).
